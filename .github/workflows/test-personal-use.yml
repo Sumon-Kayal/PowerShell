@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       os:
-        description: Operating system to build and test
+        description: Target OS (Linux = Ubuntu 26.04 LTS, Debian = Debian 13 stable)
         type: choice
         required: true
         default: Linux
         options:
           - Windows
           - Linux
+          - Debian
       branch:
         description: Source branch (blank uses the selected workflow branch)
         type: string
@@ -40,7 +41,7 @@ env:
 jobs:
   build:
     name: Build PowerShell (${{ inputs.os }})
-    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-26.04"}')[inputs.os] }}
+    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-26.04","Debian":"ubuntu-24.04"}')[inputs.os] }}
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
@@ -65,7 +66,7 @@ jobs:
   pester:
     name: Pester (${{ inputs.os }}, ${{ matrix.purpose }}, ${{ matrix.tagSet }})
     needs: build
-    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-26.04"}')[inputs.os] }}
+    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-26.04","Debian":"ubuntu-24.04"}')[inputs.os] }}
     strategy:
       fail-fast: false
       matrix:
@@ -102,7 +103,7 @@ jobs:
   xunit:
     name: xUnit (${{ inputs.os }})
     needs: build
-    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-26.04"}')[inputs.os] }}
+    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-26.04","Debian":"ubuntu-24.04"}')[inputs.os] }}
     steps:
       - name: Check out built source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -140,7 +141,7 @@ jobs:
   package:
     name: Installer (${{ inputs.os }})
     needs: build
-    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-26.04"}')[inputs.os] }}
+    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-26.04","Debian":"ubuntu-24.04"}')[inputs.os] }}
     steps:
       - name: Check out built source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,8 +155,10 @@ jobs:
         with:
           global-json-file: ./global.json
 
-      - name: Build Ubuntu DEB
+      - name: Build Linux DEB
         if: runner.os == 'Linux'
+        env:
+          TARGET_OS: ${{ inputs.os }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -174,7 +177,7 @@ jobs:
           foreach ($deb in $packages) {
             dpkg-deb --info $deb.FullName
             if ((dpkg-deb -f $deb.FullName Architecture) -ne 'amd64') { throw 'Unexpected package architecture' }
-            sudo apt-get install --simulate $deb.FullName
+            if ($env:TARGET_OS -eq 'Linux') { sudo apt-get install --simulate $deb.FullName }
             $extract = Join-Path $env:RUNNER_TEMP "deb-smoke-$($deb.BaseName)"
             dpkg-deb -x $deb.FullName $extract
             $pwsh = Get-ChildItem -Path "$extract/opt/microsoft/powershell" -Filter pwsh -File -Recurse | Select-Object -First 1
@@ -182,6 +185,29 @@ jobs:
             & $pwsh.FullName -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
             Copy-Item $deb.FullName $output.FullName
           }
+
+      - name: Install and test package on Debian 13 (Trixie)
+        if: inputs.os == 'Debian'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --pull always --platform linux/amd64 \
+            --mount "type=bind,source=$RUNNER_TEMP/personal-installers,target=/packages,readonly" \
+            debian:13-slim bash -euc '
+              cat /etc/os-release
+              test "$(dpkg --print-architecture)" = amd64
+              apt-get update
+              export DEBIAN_FRONTEND=noninteractive
+              for package in /packages/*.deb; do
+                test -f "$package"
+                name="$(dpkg-deb -f "$package" Package)"
+                apt-get install -y "$package"
+                executable="$(dpkg -L "$name" | grep -E "^/opt/microsoft/powershell/[^/]+/pwsh$")"
+                test -x "$executable"
+                "$executable" -NoLogo -NoProfile -NonInteractive -Command "\$PSVersionTable.PSVersion.ToString(); [System.Globalization.CultureInfo]::GetCultureInfo(\"en-US\").DisplayName; [System.Security.Cryptography.SHA256]::HashData([byte[]](1,2,3)) | Out-Null"
+                apt-get purge -y "$name"
+              done
+            '
 
       - name: Build Windows EXE (personal installer)
         if: runner.os == 'Windows'
@@ -299,7 +325,7 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ runner.os == 'Windows' && 'PowerShell-Windows-x64-EXE' || 'PowerShell-Ubuntu-26.04-amd64-DEB' }}
+          name: ${{ inputs.os == 'Windows' && 'PowerShell-Windows-x64-EXE' || inputs.os == 'Debian' && 'PowerShell-Debian-13-amd64-DEB' || 'PowerShell-Ubuntu-26.04-amd64-DEB' }}
           path: |
             ${{ runner.temp }}/personal-installers/*-setup.exe
             ${{ runner.temp }}/personal-installers/*.deb
