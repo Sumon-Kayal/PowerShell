@@ -183,7 +183,7 @@ jobs:
             Copy-Item $deb.FullName $output.FullName
           }
 
-      - name: Build Windows MSI (personal installer)
+      - name: Build Windows EXE (personal installer)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -200,43 +200,107 @@ jobs:
           & "$source/pwsh.exe" -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
           $version = $releaseTag.TrimStart('v')
           if ($version -notmatch '^(\d+\.\d+\.\d+)(?:-[A-Za-z0-9.-]+)?$') { throw "Unsupported release version: $version" }
-          $msiVersion = $Matches[1]
           $output = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/personal-installers" -Force
-          $wixTools = Join-Path $env:RUNNER_TEMP 'wix-tools'
-          dotnet tool install wix --version 6.0.2 --tool-path $wixTools
-          $wxs = Join-Path $env:RUNNER_TEMP 'personal-powershell.wxs'
+          $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $iscc = if ($compiler) { $compiler.Source } else { Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if (-not (Test-Path $iscc)) { throw 'Inno Setup compiler not found' }
+          }
+          $script = Join-Path $env:RUNNER_TEMP 'personal-powershell.iss'
           @'
-          <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-            <Package Name="PowerShell (Personal Build)" Manufacturer="Sumon-Kayal" Version="$(var.MsiVersion)" Scope="perMachine" UpgradeCode="D9B5A46F-4F1A-4CF1-978A-81EEDC987C0B">
-              <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer personal PowerShell build is already installed." />
-              <MediaTemplate EmbedCab="yes" />
-              <StandardDirectory Id="ProgramFiles64Folder">
-                <Directory Id="INSTALLFOLDER" Name="PowerShell Personal" />
-              </StandardDirectory>
-              <Feature Id="Main" Title="PowerShell Personal" Level="1">
-                <Files Directory="INSTALLFOLDER" Include="$(var.SourceDir)\**" />
-                <Component Directory="INSTALLFOLDER" Id="PersonalPath">
-                  <RegistryValue Root="HKLM" Key="Software\Sumon-Kayal\PowerShellPersonal" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" KeyPath="yes" />
-                  <Environment Id="AddPersonalPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" />
-                </Component>
-              </Feature>
-            </Package>
-          </Wix>
-          '@ | Set-Content -Path $wxs -Encoding utf8
-          $msi = Join-Path $output.FullName "PowerShell-$version-win-x64-personal.msi"
-          & "$wixTools/wix.exe" build -arch x64 -d "SourceDir=$source" -d "MsiVersion=$msiVersion" -o $msi $wxs
-          if (-not (Test-Path $msi)) { throw 'MSI was not produced' }
-          # Install in the ephemeral runner and launch the installed binary.
-          $log = Join-Path $env:RUNNER_TEMP 'personal-msi-install.log'
-          $process = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart /l*v `"$log`"" -Wait -PassThru
-          if ($process.ExitCode -notin 0,3010) { Get-Content $log -Tail 100; throw "MSI install failed: $($process.ExitCode)" }
+          [Setup]
+          AppId={{D9B5A46F-4F1A-4CF1-978A-81EEDC987C0B}
+          AppName=PowerShell (Personal Build)
+          AppVersion={#BuildVersion}
+          AppPublisher=Sumon-Kayal
+          DefaultDirName={autopf}\PowerShell Personal
+          DefaultGroupName=PowerShell Personal
+          UninstallDisplayIcon={app}\pwsh.exe
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequired=admin
+          ChangesEnvironment=yes
+          OutputDir={#OutputDir}
+          OutputBaseFilename=PowerShell-{#BuildVersion}-win-x64-setup
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          LicenseFile={#SourceDir}\LICENSE.txt
+
+          [Tasks]
+          Name: "addtopath"; Description: "Add personal PowerShell to system PATH"; GroupDescription: "Additional options:"
+
+          [Files]
+          Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\PowerShell Personal"; Filename: "{app}\pwsh.exe"
+
+          [Run]
+          Filename: "{app}\pwsh.exe"; Description: "Launch PowerShell Personal"; Flags: nowait postinstall skipifsilent
+
+          [Code]
+          const
+            EnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+            MarkerKey = 'Software\Sumon-Kayal\PowerShellPersonal';
+
+          procedure CurStepChanged(CurStep: TSetupStep);
+          var
+            CurrentPath, AppPath: string;
+          begin
+            if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+            begin
+              AppPath := ExpandConstant('{app}');
+              if not RegQueryStringValue(HKLM, EnvKey, 'Path', CurrentPath) then
+                CurrentPath := '';
+              if Pos(';' + Uppercase(AppPath) + ';', ';' + Uppercase(CurrentPath) + ';') = 0 then
+              begin
+                if CurrentPath <> '' then
+                  CurrentPath := CurrentPath + ';';
+                if RegWriteExpandStringValue(HKLM, EnvKey, 'Path', CurrentPath + AppPath) then
+                  RegWriteStringValue(HKLM, MarkerKey, 'AddedPath', AppPath)
+                else
+                  Log('Unable to update system PATH');
+              end;
+            end;
+          end;
+
+          procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+          var
+            CurrentPath, AppPath, WrappedPath: string;
+          begin
+            if CurUninstallStep = usUninstall then
+            begin
+              if RegQueryStringValue(HKLM, MarkerKey, 'AddedPath', AppPath) and
+                 RegQueryStringValue(HKLM, EnvKey, 'Path', CurrentPath) then
+              begin
+                WrappedPath := ';' + CurrentPath + ';';
+                if StringChangeEx(WrappedPath, ';' + AppPath + ';', ';', True) > 0 then
+                begin
+                  Delete(WrappedPath, 1, 1);
+                  if Length(WrappedPath) > 0 then
+                    Delete(WrappedPath, Length(WrappedPath), 1);
+                  if RegWriteExpandStringValue(HKLM, EnvKey, 'Path', WrappedPath) then
+                    RegDeleteValue(HKLM, MarkerKey, 'AddedPath');
+                end;
+              end;
+            end;
+          end;
+          '@ | Set-Content -Path $script -Encoding utf8
+          & $iscc "/DBuildVersion=$version" "/DSourceDir=$source" "/DOutputDir=$($output.FullName)" $script
+          $installer = Join-Path $output.FullName "PowerShell-$version-win-x64-setup.exe"
+          if (-not (Test-Path $installer)) { throw 'EXE installer was not produced' }
+          $log = Join-Path $env:RUNNER_TEMP 'personal-exe-install.log'
+          $process = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/LOG=`"$log`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { if (Test-Path $log) { Get-Content $log -Tail 100 }; throw "EXE installation failed: $($process.ExitCode)" }
           & "$env:ProgramFiles/PowerShell Personal/pwsh.exe" -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
 
       - name: Upload installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ runner.os == 'Windows' && 'PowerShell-Windows-x64-MSI' || 'PowerShell-Ubuntu-26.04-amd64-DEB' }}
+          name: ${{ runner.os == 'Windows' && 'PowerShell-Windows-x64-EXE' || 'PowerShell-Ubuntu-26.04-amd64-DEB' }}
           path: |
-            ${{ runner.temp }}/personal-installers/*.msi
+            ${{ runner.temp }}/personal-installers/*-setup.exe
             ${{ runner.temp }}/personal-installers/*.deb
           if-no-files-found: error
