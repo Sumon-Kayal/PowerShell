@@ -12,7 +12,6 @@ on:
         default: Linux
         options:
           - Windows
-          - macOS
           - Linux
       branch:
         description: Source branch (blank uses the selected workflow branch)
@@ -33,7 +32,6 @@ env:
   __SuppressAnsiEscapeSequences: 1
   FORCE_FEATURE: 'False'
   FORCE_PACKAGE: 'False'
-  HOMEBREW_NO_ANALYTICS: 1
   NUGET_KEY: none
   system_debug: 'false'
   SYSTEM_ARTIFACTSDIRECTORY: ${{ github.workspace }}/artifacts
@@ -42,7 +40,7 @@ env:
 jobs:
   build:
     name: Build PowerShell (${{ inputs.os }})
-    runs-on: ${{ fromJSON('{"Windows":"windows-latest","macOS":"macos-15-intel","Linux":"ubuntu-24.04"}')[inputs.os] }}
+    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-24.04"}')[inputs.os] }}
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
@@ -67,7 +65,7 @@ jobs:
   pester:
     name: Pester (${{ inputs.os }}, ${{ matrix.purpose }}, ${{ matrix.tagSet }})
     needs: build
-    runs-on: ${{ fromJSON('{"Windows":"windows-latest","macOS":"macos-15-intel","Linux":"ubuntu-24.04"}')[inputs.os] }}
+    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-24.04"}')[inputs.os] }}
     strategy:
       fail-fast: false
       matrix:
@@ -93,8 +91,8 @@ jobs:
           tagSet: ${{ matrix.tagSet }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Linux or macOS Pester tests
-        if: runner.os != 'Windows'
+      - name: Linux Pester tests
+        if: runner.os == 'Linux'
         uses: ./.github/actions/test/nix
         with:
           purpose: ${{ matrix.purpose }}
@@ -104,7 +102,7 @@ jobs:
   xunit:
     name: xUnit (${{ inputs.os }})
     needs: build
-    runs-on: ${{ fromJSON('{"Windows":"windows-latest","macOS":"macos-15-intel","Linux":"ubuntu-24.04"}')[inputs.os] }}
+    runs-on: ${{ fromJSON('{"Windows":"windows-latest","Linux":"ubuntu-24.04"}')[inputs.os] }}
     steps:
       - name: Check out built source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
