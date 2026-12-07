@@ -378,6 +378,65 @@ jobs:
           if ($process.ExitCode -ne 0) { if (Test-Path $log) { Get-Content $log -Tail 100 }; throw "EXE installation failed: $($process.ExitCode)" }
           & "$env:ProgramFiles/PowerShell Personal/pwsh.exe" -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
 
+      - name: Debug-sign Windows installer (ephemeral certificate)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = Join-Path $env:RUNNER_TEMP 'personal-installers'
+          $installers = @(Get-ChildItem -LiteralPath $output -Filter '*-setup.exe' -File)
+          if ($installers.Count -eq 0) { throw 'No Windows installer to sign' }
+          $publicCert = Join-Path $output 'debug-signing-public.cer'
+          $cert = $null
+          try {
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Sumon-Kayal PowerShell Debug $env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(90)
+            Export-Certificate -Cert $cert -FilePath $publicCert | Out-Null
+            # Trust only in this disposable runner, solely for signature verification.
+            Import-Certificate -FilePath $publicCert -CertStoreLocation 'Cert:\CurrentUser\Root' | Out-Null
+            foreach ($installer in $installers) {
+              $signed = Set-AuthenticodeSignature -FilePath $installer.FullName -Certificate $cert -HashAlgorithm SHA256
+              if ($signed.Status -ne 'Valid') { throw "Signing failed: $($signed.StatusMessage)" }
+              $verified = Get-AuthenticodeSignature -FilePath $installer.FullName
+              if ($verified.Status -ne 'Valid' -or $verified.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+                throw "Debug signature verification failed for $($installer.Name)"
+              }
+              Write-Host "Verified debug signature: $($installer.Name)"
+              Write-Host "Certificate thumbprint: $($cert.Thumbprint)"
+            }
+          } finally {
+            if ($cert) {
+              Remove-Item -LiteralPath "Cert:\CurrentUser\Root\$($cert.Thumbprint)" -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Debug-sign DEB packages (ephemeral GPG key)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export GNUPGHOME
+          GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/powershell-debug-gpg.XXXXXXXX")"
+          trap 'gpgconf --homedir "$GNUPGHOME" --kill gpg-agent || true; rm -rf -- "$GNUPGHOME"' EXIT
+          output="$RUNNER_TEMP/personal-installers"
+          uid="Sumon-Kayal PowerShell Debug $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gpg --batch --no-tty --pinentry-mode loopback --passphrase '' \
+            --quick-generate-key "$uid" rsa3072 sign 90d
+          fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" && !seen++ {print $10}')"
+          test -n "$fingerprint"
+          gpg --batch --export "$fingerprint" > "$output/debug-signing-public.gpg"
+          shopt -s nullglob
+          packages=("$output"/*.deb)
+          (( ${#packages[@]} > 0 ))
+          for package in "${packages[@]}"; do
+            gpg --batch --no-tty --pinentry-mode loopback --passphrase '' \
+              --local-user "$fingerprint" --digest-algo SHA256 \
+              --armor --detach-sign --output "$package.asc" "$package"
+            gpgv --keyring "$output/debug-signing-public.gpg" "$package.asc" "$package"
+          done
+          echo "Verified debug signatures with public fingerprint: $fingerprint"
+
       - name: Upload installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -385,4 +444,7 @@ jobs:
           path: |
             ${{ runner.temp }}/personal-installers/*-setup.exe
             ${{ runner.temp }}/personal-installers/*.deb
+            ${{ runner.temp }}/personal-installers/*.deb.asc
+            ${{ runner.temp }}/personal-installers/debug-signing-public.cer
+            ${{ runner.temp }}/personal-installers/debug-signing-public.gpg
           if-no-files-found: error
