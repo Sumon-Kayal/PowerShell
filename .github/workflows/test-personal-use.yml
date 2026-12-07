@@ -60,8 +60,36 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Unable to resolve source commit" }
           "commit=$commit" >> $env:GITHUB_OUTPUT
 
+      - name: Capture build environment
+        shell: pwsh
+        run: |
+          Import-Module ./tools/ci.psm1
+          Show-Environment
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: ./global.json
+
+      - name: Bootstrap
+        shell: pwsh
+        run: |
+          Import-Module ./tools/ci.psm1
+          Invoke-CIInstall -SkipUser
+          Sync-PSTags -AddRemoteIfMissing
+
       - name: Build
-        uses: ./.github/actions/build/ci
+        shell: pwsh
+        run: |
+          Import-Module ./tools/ci.psm1
+          Invoke-CIBuild
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build
+          path: ${{ runner.workspace }}/build
+          if-no-files-found: error
 
   pester:
     name: Pester (${{ inputs.os }}, ${{ matrix.purpose }}, ${{ matrix.tagSet }})
@@ -83,6 +111,34 @@ jobs:
           ref: ${{ needs.build.outputs.commit }}
           fetch-depth: 1000
           persist-credentials: false
+
+      - name: Refresh legacy CI action pins (runner only)
+        shell: pwsh
+        run: |
+          # Only edit disposable GitHub Actions metadata, not PowerShell source.
+          # Keep upstream CI files unchanged in the repository.
+          $replacements = [ordered]@{
+            'actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1' = 'actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0'
+            'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2' = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2'
+            'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0' = 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1'
+            'actions/github-script@e69ef5462fd455e02edcaf4dd7708eda96b9eda0 # v7.0.0' = 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0'
+          }
+          $platformAction = if ($IsWindows) { 'windows' } else { 'nix' }
+          $files = @(
+            "./.github/actions/test/$platformAction/action.yml"
+            './.github/actions/test/process-pester-results/action.yml'
+          )
+          foreach ($file in $files) {
+            $original = Get-Content -LiteralPath $file -Raw
+            $updated = $original
+            foreach ($old in $replacements.Keys) {
+              $updated = $updated.Replace($old, $replacements[$old])
+            }
+            if ($updated -cne $original) {
+              [System.IO.File]::WriteAllText((Resolve-Path $file).Path, $updated)
+              Write-Host "Updated action pins in $file for this run"
+            }
+          }
 
       - name: Windows Pester tests
         if: runner.os == 'Windows'
